@@ -1,30 +1,63 @@
-# Hermes Desktop 安装 / 更新器（自用）
+# Hermes Desktop 安装 / 更新器（自用，国内多源回退）
 # 用法：
-#   .\hermes-desktop.ps1 -Install     首次安装
-#   .\hermes-desktop.ps1 -Update      检查并更新
-#   .\hermes-desktop.ps1 -Check       只看有没有新版
+#   .\hermes-desktop.ps1 -Check              看有没有新版
+#   .\hermes-desktop.ps1 -Install            首次安装（默认自包含版）
+#   .\hermes-desktop.ps1 -Update             检查并更新
+#   .\hermes-desktop.ps1 -Install -Unpacked  改用壳版（体积小，需本机已装 Hermes）
 
 [CmdletBinding()]
 param(
     [switch]$Install,
     [switch]$Update,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$Unpacked
 )
 
 $ErrorActionPreference = 'Stop'
-$Repo   = 'sfy2022/hermes-win-build'
-$Target = Join-Path $env:LOCALAPPDATA 'Programs\HermesDesktop'
-$State  = Join-Path $Target 'version.json'
-$ExeName = 'hermes.exe'
+$Repo    = 'sfy2022/hermes-win-build'
+$Target  = Join-Path $env:LOCALAPPDATA 'Programs\HermesDesktop'
+$State   = Join-Path $Target 'version.json'
+$ExeName = 'Hermes.exe'
+
+# 国内加速镜像：按顺序在前缀后拼上 GitHub 原始下载地址
+$Mirrors = @(
+    '',
+    'https://ghfast.top/',
+    'https://gh-proxy.com/',
+    'https://ghproxy.net/'
+)
 
 function Get-LatestRelease {
     $h = @{ 'User-Agent' = 'hermes-desktop-updater'; 'Accept' = 'application/vnd.github+json' }
-    Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers $h -TimeoutSec 30
+    $api = "https://api.github.com/repos/$Repo/releases?per_page=20"
+    for ($i = 1; $i -le 4; $i++) {
+        try { return (Invoke-RestMethod $api -Headers $h -TimeoutSec 30) } catch {
+            if ($i -eq 4) { throw }
+            Start-Sleep -Seconds 3
+        }
+    }
+}
+
+function Select-Asset {
+    param($Releases)
+    $want = if ($Unpacked) { 'unpacked' } else { 'bundled' }
+    $preferred = @()
+    $fallback  = @()
+    foreach ($rel in $Releases) {
+        foreach ($a in $rel.assets) {
+            if ($a.name -notlike '*.zip') { continue }
+            $item = [pscustomobject]@{ Release = $rel; Asset = $a }
+            if ($a.name -like "*-$want.zip") { $preferred += $item } else { $fallback += $item }
+        }
+    }
+    if ($preferred.Count -gt 0) { return $preferred[0] }
+    if ($fallback.Count -gt 0) { return $fallback[0] }
+    throw "没有找到可用的 zip 资产"
 }
 
 function Get-InstalledVersion {
     if (Test-Path $State) {
-        try { return (Get-Content $State -Raw | ConvertFrom-Json).tag } catch { return $null }
+        try { return (Get-Content $State -Raw | ConvertFrom-Json) } catch { return $null }
     }
     return $null
 }
@@ -34,31 +67,32 @@ function Stop-Running {
         Write-Host "  关闭正在运行的 $($_.ProcessName) (PID $($_.Id))"
         $_ | Stop-Process -Force -ErrorAction SilentlyContinue
     }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 600
 }
 
 function Save-Asset {
     param($Asset, [string]$OutFile)
-    Write-Host "  下载 $($Asset.name) ($([math]::Round($Asset.size/1MB,1)) MB) ..."
     $tmp = "$OutFile.part"
-    # GitHub 的 release-assets 主机在国内会间歇性连不上，多重试几次
-    & curl.exe -L --fail --retry 6 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o $tmp $Asset.browser_download_url
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  curl 直连失败，改用 Invoke-WebRequest 再试"
-        try {
-            Invoke-WebRequest $Asset.browser_download_url -OutFile $tmp -TimeoutSec 1800
-        } catch {
-            throw "下载失败（GitHub 资源域名在国内不稳定）。可挂代理后重试，或改用镜像地址：$($Asset.browser_download_url)"
+    $lastErr = $null
+    foreach ($m in $Mirrors) {
+        $url = $m + $Asset.browser_download_url
+        $label = if ($m) { "镜像 $m" } else { 'GitHub 直连' }
+        Write-Host "  下载 $($Asset.name) ($([math]::Round($Asset.size/1MB,1)) MB) via $label ..."
+        & curl.exe -L --fail --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 -o $tmp $url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $tmp) -and (Get-Item $tmp).Length -gt 0) {
+            Move-Item -LiteralPath $tmp -Destination $OutFile -Force
+            Write-Host "  OK"
+            return
         }
+        $lastErr = "code=$LASTEXITCODE"
+        Write-Host "  失败 ($lastErr)，换下一个源"
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
     }
-    Move-Item -LiteralPath $tmp -Destination $OutFile -Force
+    throw "所有下载源都失败（$lastErr）。可挂代理后重试。"
 }
 
 function Install-FromRelease {
-    param($Release)
-
-    $asset = $Release.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
-    if (-not $asset) { throw "该 Release 没有 zip 资产: $($Release.tag_name)" }
+    param($Release, $Asset)
 
     Stop-Running
 
@@ -66,7 +100,7 @@ function Install-FromRelease {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     $zip = Join-Path $stage 'pkg.zip'
 
-    Save-Asset -Asset $asset -OutFile $zip
+    Save-Asset -Asset $Asset -OutFile $zip
 
     Write-Host "  校验 SHA256 ..."
     $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
@@ -93,9 +127,10 @@ function Install-FromRelease {
     @{
         tag         = $Release.tag_name
         name        = $Release.name
+        variant     = if ($Asset.name -like '*-bundled.zip') { 'bundled' } elseif ($Asset.name -like '*-unpacked.zip') { 'unpacked' } else { 'unknown' }
+        asset       = $Asset.name
         sha256      = $sha
         installedAt = (Get-Date).ToString('s')
-        asset       = $asset.name
     } | ConvertTo-Json | Set-Content -Path $State -Encoding UTF8
 
     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
@@ -121,27 +156,36 @@ function New-DesktopShortcut {
 # ---------- main ----------
 
 if (-not ($Install -or $Update -or $Check)) {
-    Write-Host "用法: .\hermes-desktop.ps1 -Install | -Update | -Check"
+    Write-Host "用法: .\hermes-desktop.ps1 -Check | -Install | -Update [-Unpacked]"
     exit 1
 }
 
-Write-Host "查询最新版本 ($Repo) ..."
-$latest = Get-LatestRelease
-$current = Get-InstalledVersion
-Write-Host "  最新: $($latest.tag_name)  已装: $(if($current){$current}else{'未安装'})"
+Write-Host "查询版本列表 ($Repo) ..."
+$releases = Get-LatestRelease
+$pick     = Select-Asset -Releases $releases
+$latest   = $pick.Release
+$asset    = $pick.Asset
+$state    = Get-InstalledVersion
+$current  = if ($state) { $state.tag } else { '未安装' }
+
+Write-Host "  最新: $($latest.tag_name)  [$($asset.name)]"
+Write-Host "  已装: $current$(if($state.variant){" ($($state.variant))"}else{''})"
 
 if ($Check) {
-    if ($latest.tag_name -eq $current) { Write-Host "已是最新。" } else { Write-Host "有新版可用。" }
-    $latest.assets | ForEach-Object { Write-Host "  - $($_.name)  $([math]::Round($_.size/1MB,1)) MB" }
+    if ($latest.tag_name -eq $current -and $state -and $asset.name -eq $state.asset) {
+        Write-Host "已是最新。"
+    } else {
+        Write-Host "有新版可用。"
+    }
     exit 0
 }
 
-if ($Update -and $latest.tag_name -eq $current) {
+if ($Update -and $state -and $latest.tag_name -eq $current -and $asset.name -eq $state.asset) {
     Write-Host "已是最新，无需更新。"
     exit 0
 }
 
-$exe = Install-FromRelease -Release $latest
+$exe = Install-FromRelease -Release $latest -Asset $asset
 Write-Host ""
 Write-Host "完成。可执行文件: $exe"
 if ($Install) { Write-Host "启动: & '$exe'" }
