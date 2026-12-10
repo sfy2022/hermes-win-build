@@ -11,7 +11,9 @@ on:
         description: "bundled = self-contained with Python runtime, unpacked = shell only"
         required: true
         type: choice
-        options: ["bundled", "unpacked"]
+        options:
+          - bundled
+          - unpacked
         default: "bundled"
   schedule:
     - cron: "0 20 * * *"
@@ -26,7 +28,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
       GH_TOKEN: ${{ github.token }}
@@ -40,20 +42,27 @@ jobs:
             $rel = Invoke-RestMethod "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest" -Headers @{ "User-Agent" = "ci" }
             $want = $rel.tag_name
           }
-          Write-Output "building upstream ref: $want"
+          $variant = "${{ inputs.variant }}"
+          if ([string]::IsNullOrWhiteSpace($variant)) { $variant = "bundled" }
+          Write-Output "upstream=$want variant=$variant"
           "tag=$want" >> $env:GITHUB_OUTPUT
-          "out_tag=$want-win.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
+          "variant=$variant" >> $env:GITHUB_OUTPUT
+          "out_tag=$want-win-$variant.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
 
       - name: Skip if already built
         id: guard
         shell: pwsh
         env:
           UPSTREAM: ${{ steps.resolve.outputs.tag }}
+          VARIANT: ${{ steps.resolve.outputs.variant }}
         run: |
-          $rels = Invoke-RestMethod "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" -Headers @{ "User-Agent" = "ci"; "Authorization" = "token $env:GH_TOKEN" }
-          $hit = $rels | Where-Object { $_.tag_name -like "$env:UPSTREAM-win.*" } | Select-Object -First 1
+          $rels = Invoke-RestMethod "https://api.github.com/repos/${{ github.repository }}/releases?per_page=50" -Headers @{ "User-Agent" = "ci"; "Authorization" = "token $env:GH_TOKEN" }
+          $hit = $rels | Where-Object {
+            $_.tag_name -like "$env:UPSTREAM-win-*" -and
+            ($_.assets | Where-Object { $_.name -like "*-$($env:VARIANT).zip" })
+          } | Select-Object -First 1
           if ($hit -and "${{ inputs.ref }}" -eq "auto") {
-            Write-Output "already have $($hit.tag_name) for $env:UPSTREAM, skipping"
+            Write-Output "already have $($hit.tag_name) ($env:VARIANT) for $env:UPSTREAM, skipping"
             "skip=true" >> $env:GITHUB_OUTPUT
           } else {
             "skip=false" >> $env:GITHUB_OUTPUT
@@ -96,21 +105,85 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Stage agent payload (self-contained)
-        if: steps.guard.outputs.skip != 'true' && inputs.variant == 'bundled'
+        if: steps.guard.outputs.skip != 'true' && steps.resolve.outputs.variant == 'bundled'
         shell: pwsh
         env:
           PYTHONUTF8: "1"
         run: |
-          $ws = (Get-Location).Path
+          $ws    = (Get-Location).Path
           $work  = Join-Path $env:RUNNER_TEMP "payload-job"
           $cache = Join-Path $env:RUNNER_TEMP "payload-inputs"
           $out   = Join-Path $ws "build/agent-payload"
-          Write-Output "prepare phase (acquires python-build-standalone + deps)..."
+          Write-Output "=== prepare phase: python-build-standalone + deps ==="
           python -S -B scripts/bundles/native_build.py --prepare-only --source $ws --work $work --cache $cache --out $out --ref HEAD
           if ($LASTEXITCODE -ne 0) { throw "payload prepare failed" }
-          Write-Output "assemble phase..."
+          Write-Output "=== assemble phase ==="
           python -S -B scripts/bundles/native_build.py --prepared (Join-Path $ws "build/agent-payload.prepared.json")
           if ($LASTEXITCODE -ne 0) { throw "payload assemble failed" }
-          Get-ChildItem $out | Select-Object -First 10 Name, Length | Format-Table -AutoSize | Out-String
+          $mb = [math]::Round(((Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
+          Write-Output "payload size: $mb MB"
 
       - name: Prepare Electron runtime
+        if: steps.guard.outputs.skip != 'true'
+        shell: pwsh
+        run: node scripts/build/electron-runtime.mjs --source .
+
+      - name: Build desktop app
+        if: steps.guard.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          HERMES_DESKTOP_VARIANT: ${{ steps.resolve.outputs.variant }}
+        run: |
+          cd apps/desktop
+          pnpm run pack
+          Get-ChildItem release | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+
+      - name: Zip and hash
+        if: steps.guard.outputs.skip != 'true'
+        id: pack
+        shell: pwsh
+        env:
+          REF: ${{ steps.resolve.outputs.tag }}
+          VARIANT: ${{ steps.resolve.outputs.variant }}
+        run: |
+          $src = "apps/desktop/release/win-unpacked"
+          if (-not (Test-Path $src)) { throw "win-unpacked missing" }
+          $name = "hermes-desktop-$env:REF-win-x64-$env:VARIANT.zip"
+          Write-Output "zipping $name ..."
+          tar -a -c -f $name -C $src .
+          if ($LASTEXITCODE -ne 0) { Compress-Archive -Path "$src/*" -DestinationPath $name -CompressionLevel Optimal }
+          $sha = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          $mb = [math]::Round((Get-Item $name).Length / 1MB, 1)
+          Write-Output "$name  $mb MB  sha256=$sha"
+          "zip=$name" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "mb=$mb" >> $env:GITHUB_OUTPUT
+
+      - name: Upload workflow artifact
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-desktop-win-x64-${{ steps.resolve.outputs.variant }}
+          path: hermes-desktop-*-win-x64-*.zip
+          retention-days: 7
+
+      - name: Publish release
+        if: steps.guard.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          UPSTREAM: ${{ steps.resolve.outputs.tag }}
+          VARIANT: ${{ steps.resolve.outputs.variant }}
+          OUT_TAG: ${{ steps.resolve.outputs.out_tag }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+          SHA: ${{ steps.pack.outputs.sha }}
+          MB: ${{ steps.pack.outputs.mb }}
+          REPO: ${{ github.repository }}
+        run: |
+          $H = @{ Authorization = "token $env:GH_TOKEN"; "User-Agent" = "hermes-ci"; Accept = "application/vnd.github+json" }
+          $variantNote = if ($env:VARIANT -eq "bundled") { "Self-contained: bundles the Python agent runtime, no external Hermes install needed." } else { "Shell only: requires an existing Hermes install on the machine." }
+          $notes = "Self-built from NousResearch/hermes-agent@$($env:UPSTREAM)`n`nVariant: $($env:VARIANT) - $variantNote`nUnsigned build. Portable zip, install/update via hermes-desktop.ps1.`nSize: $($env:MB) MB`nSHA256: $($env:SHA)"
+          $relBody = @{ tag_name = $env:OUT_TAG; name = "Hermes Desktop $($env:UPSTREAM) ($($env:VARIANT), win x64)"; body = $notes; draft = $false; prerelease = $false } | ConvertTo-Json
+          $rel = Invoke-RestMethod "https://api.github.com/repos/$($env:REPO)/releases" -Method Post -Body $relBody -ContentType "application/json" -Headers $H -TimeoutSec 60
+          Write-Output "release id=$($rel.id) tag=$($rel.tag_name)"
+          $up = Invoke-RestMethod "https://uploads.github.com/repos/$($env:REPO)/releases/$($rel.id)/assets?name=$($env:ZIP)" -Method Post -InFile $env:ZIP -ContentType "application/zip" -Headers $H -TimeoutSec 1800
+          Write-Output "asset: $($up.name) $([math]::Round($up.size/1MB,1)) MB -> $($up.browser_download_url)"
