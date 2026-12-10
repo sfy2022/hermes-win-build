@@ -128,15 +128,12 @@ jobs:
           ZIP: ${{ steps.pack.outputs.zip }}
           SHA: ${{ steps.pack.outputs.sha }}
           MB: ${{ steps.pack.outputs.mb }}
+          REPO: ${{ github.repository }}
         run: |
-          git tag $env:OUT_TAG
-          git push origin $env:OUT_TAG
-          $body = @"
-          Self-built from NousResearch/hermes-agent@$env:UPSTREAM
-          Variant: unpacked shell (no bundled Python payload) — requires an existing Hermes install on the machine.
-          Unsigned build. Portable zip, install via hermes-desktop.ps1.
-          SHA256: $env:SHA
-          "@
-          $body | Out-File -FilePath notes.md -Encoding utf8
-          & gh release create $env:OUT_TAG $env:ZIP --title "Hermes Desktop $env:UPSTREAM (win x64)" --notes-file notes.md
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          $H = @{ Authorization = "token $env:GH_TOKEN"; "User-Agent" = "hermes-ci"; Accept = "application/vnd.github+json" }
+          $notes = "Self-built from NousResearch/hermes-agent@$($env:UPSTREAM)`n`nVariant: unpacked shell (no bundled Python payload) - requires an existing Hermes install on the machine.`nUnsigned build. Portable zip, install via hermes-desktop.ps1.`nSize: $($env:MB) MB`nSHA256: $($env:SHA)"
+          $relBody = @{ tag_name = $env:OUT_TAG; name = "Hermes Desktop $($env:UPSTREAM) (win x64)"; body = $notes; draft = $false; prerelease = $false } | ConvertTo-Json
+          $rel = Invoke-RestMethod "https://api.github.com/repos/$($env:REPO)/releases" -Method Post -Body $relBody -ContentType "application/json" -Headers $H -TimeoutSec 60
+          Write-Output "release id=$($rel.id) tag=$($rel.tag_name)"
+          $up = Invoke-RestMethod "https://uploads.github.com/repos/$($env:REPO)/releases/$($rel.id)/assets?name=$($env:ZIP)" -Method Post -InFile $env:ZIP -ContentType "application/zip" -Headers $H -TimeoutSec 1800
+          Write-Output "asset: $($up.name) $([math]::Round($up.size/1MB,1)) MB -> $($up.browser_download_url)"
