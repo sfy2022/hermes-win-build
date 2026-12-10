@@ -137,6 +137,14 @@ jobs:
         env:
           HERMES_DESKTOP_VARIANT: ${{ steps.resolve.outputs.variant }}
         run: |
+          $ws = (Get-Location).Path
+          $pyDir = Get-ChildItem (Join-Path $ws "apps/desktop/build/agent-payload/tools") -Directory -Filter "python-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($pyDir) {
+            $env:HERMES_PYTHON = Join-Path $pyDir.FullName "python.exe"
+            Write-Output "HERMES_PYTHON=$env:HERMES_PYTHON"
+          } else {
+            Write-Output "no payload python found, leaving HERMES_PYTHON unset"
+          }
           cd apps/desktop
           pnpm run pack
           Get-ChildItem release | Select-Object Name, Length | Format-Table -AutoSize | Out-String
