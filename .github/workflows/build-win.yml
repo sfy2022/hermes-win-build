@@ -4,39 +4,71 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Upstream tag to build"
+        description: "Upstream tag to build, or auto = latest stable release"
         required: true
-        default: "v1.0.0"
+        default: "auto"
+  schedule:
+    - cron: "0 20 * * *"
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-win
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Resolve upstream ref
+        id: resolve
+        shell: pwsh
+        run: |
+          $want = "${{ inputs.ref }}"
+          if ([string]::IsNullOrWhiteSpace($want) -or $want -eq "auto") {
+            $rel = Invoke-RestMethod "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest" -Headers @{ "User-Agent" = "ci" }
+            $want = $rel.tag_name
+          }
+          Write-Output "building upstream ref: $want"
+          "tag=$want" >> $env:GITHUB_OUTPUT
+          "out_tag=$want-win.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
+
+      - name: Skip if already built
+        id: guard
+        shell: pwsh
+        env:
+          UPSTREAM: ${{ steps.resolve.outputs.tag }}
+        run: |
+          $rels = Invoke-RestMethod "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" -Headers @{ "User-Agent" = "ci"; "Authorization" = "token $env:GH_TOKEN" }
+          $hit = $rels | Where-Object { $_.tag_name -like "$env:UPSTREAM-win.*" } | Select-Object -First 1
+          if ($hit -and "${{ inputs.ref }}" -eq "auto") {
+            Write-Output "already have $($hit.tag_name) for $env:UPSTREAM, skipping"
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+
       - name: Checkout upstream source
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.resolve.outputs.tag }}
           fetch-depth: 1
 
-      - name: Show source version
-        shell: pwsh
-        run: |
-          git log -1 --oneline
-          Get-Content package.json -TotalCount 6
-
       - name: Setup Node 26
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "26"
 
       - name: Enable pinned pnpm
+        if: steps.guard.outputs.skip != 'true'
         shell: pwsh
         run: |
           $pin = (Get-Content pm/lock.json -Raw | ConvertFrom-Json).packages.pnpm.version
@@ -47,40 +79,64 @@ jobs:
           node --version
 
       - name: Setup Python 3.14
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
 
       - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
         shell: pwsh
         run: pnpm install --frozen-lockfile
 
       - name: Prepare Electron runtime
+        if: steps.guard.outputs.skip != 'true'
         shell: pwsh
         run: node scripts/build/electron-runtime.mjs --source .
 
       - name: Build unpacked desktop app
+        if: steps.guard.outputs.skip != 'true'
         shell: pwsh
         run: |
           cd apps/desktop
           pnpm run pack
 
-      - name: Inspect output
+      - name: Zip and hash
+        if: steps.guard.outputs.skip != 'true'
+        id: pack
         shell: pwsh
-        run: Get-ChildItem apps/desktop/release | Select-Object Name, Length | Format-Table -AutoSize | Out-String
-
-      - name: Zip build
-        shell: pwsh
+        env:
+          REF: ${{ steps.resolve.outputs.tag }}
         run: |
           $src = "apps/desktop/release/win-unpacked"
           if (-not (Test-Path $src)) { throw "win-unpacked missing" }
-          $dst = "hermes-desktop-${{ inputs.ref }}-win-x64.zip"
-          Compress-Archive -Path "$src/*" -DestinationPath $dst -CompressionLevel Optimal
-          Get-Item $dst | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+          $name = "hermes-desktop-$env:REF-win-x64.zip"
+          Compress-Archive -Path "$src/*" -DestinationPath $name -CompressionLevel Optimal
+          $sha = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          $mb = [math]::Round((Get-Item $name).Length / 1MB, 1)
+          Write-Output "$name  $mb MB  sha256=$sha"
+          "zip=$name" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "mb=$mb" >> $env:GITHUB_OUTPUT
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: hermes-desktop-win-x64
-          path: hermes-desktop-*.zip
-          retention-days: 7
+      - name: Publish release
+        if: steps.guard.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          UPSTREAM: ${{ steps.resolve.outputs.tag }}
+          OUT_TAG: ${{ steps.resolve.outputs.out_tag }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+          SHA: ${{ steps.pack.outputs.sha }}
+          MB: ${{ steps.pack.outputs.mb }}
+        run: |
+          git tag $env:OUT_TAG
+          git push origin $env:OUT_TAG
+          $body = @"
+          Self-built from NousResearch/hermes-agent@$env:UPSTREAM
+          Variant: unpacked shell (no bundled Python payload) — requires an existing Hermes install on the machine.
+          Unsigned build. Portable zip, install via hermes-desktop.ps1.
+          SHA256: $env:SHA
+          "@
+          $body | Out-File -FilePath notes.md -Encoding utf8
+          & gh release create $env:OUT_TAG $env:ZIP --title "Hermes Desktop $env:UPSTREAM (win x64)" --notes-file notes.md
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
