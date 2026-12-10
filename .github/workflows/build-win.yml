@@ -113,12 +113,15 @@ jobs:
           $ws    = (Get-Location).Path
           $work  = Join-Path $env:RUNNER_TEMP "payload-job"
           $cache = Join-Path $env:RUNNER_TEMP "payload-inputs"
-          $out   = Join-Path $ws "build/agent-payload"
+          $out   = Join-Path $ws "apps/desktop/build/agent-payload"
+          $prep  = Join-Path $ws "apps/desktop/build/agent-payload.prepared.json"
           Write-Output "=== prepare phase: python-build-standalone + deps ==="
           python -S -B scripts/bundles/native_build.py --prepare-only --source $ws --work $work --cache $cache --out $out --ref HEAD
           if ($LASTEXITCODE -ne 0) { throw "payload prepare failed" }
+          if (-not (Test-Path $prep)) { $prep = Join-Path $ws "build/agent-payload.prepared.json" }
+          Write-Output "prepared receipt: $prep"
           Write-Output "=== assemble phase ==="
-          python -S -B scripts/bundles/native_build.py --prepared (Join-Path $ws "build/agent-payload.prepared.json")
+          python -S -B scripts/bundles/native_build.py --prepared $prep
           if ($LASTEXITCODE -ne 0) { throw "payload assemble failed" }
           $mb = [math]::Round(((Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
           Write-Output "payload size: $mb MB"
