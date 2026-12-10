@@ -55,6 +55,10 @@ jobs:
         shell: pwsh
         run: pnpm install --frozen-lockfile
 
+      - name: Prepare Electron runtime
+        shell: pwsh
+        run: node scripts/build/electron-runtime.mjs --source .
+
       - name: Build unpacked desktop app
         shell: pwsh
         run: |
