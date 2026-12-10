@@ -36,11 +36,13 @@ jobs:
         with:
           node-version: "26"
 
-      - name: Enable pnpm 12
+      - name: Enable pinned pnpm
         shell: pwsh
         run: |
+          $pin = (Get-Content pm/lock.json -Raw | ConvertFrom-Json).packages.pnpm.version
+          Write-Output "repo pins pnpm $pin"
           corepack enable
-          corepack prepare pnpm@12 --activate
+          corepack prepare "pnpm@$pin" --activate
           pnpm --version
           node --version
 
