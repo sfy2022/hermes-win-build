@@ -1,0 +1,80 @@
+name: Build Hermes Desktop (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag to build"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Show source version
+        shell: pwsh
+        run: |
+          git log -1 --oneline
+          Get-Content package.json -TotalCount 6
+
+      - name: Setup Node 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Enable pnpm 12
+        shell: pwsh
+        run: |
+          corepack enable
+          corepack prepare pnpm@12 --activate
+          pnpm --version
+          node --version
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Build unpacked desktop app
+        shell: pwsh
+        run: |
+          cd apps/desktop
+          pnpm run pack
+
+      - name: Inspect output
+        shell: pwsh
+        run: Get-ChildItem apps/desktop/release | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+
+      - name: Zip build
+        shell: pwsh
+        run: |
+          $src = "apps/desktop/release/win-unpacked"
+          if (-not (Test-Path $src)) { throw "win-unpacked missing" }
+          $dst = "hermes-desktop-${{ inputs.ref }}-win-x64.zip"
+          Compress-Archive -Path "$src/*" -DestinationPath $dst -CompressionLevel Optimal
+          Get-Item $dst | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-desktop-win-x64
+          path: hermes-desktop-*.zip
+          retention-days: 7
