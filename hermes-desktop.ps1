@@ -41,10 +41,15 @@ function Save-Asset {
     param($Asset, [string]$OutFile)
     Write-Host "  下载 $($Asset.name) ($([math]::Round($Asset.size/1MB,1)) MB) ..."
     $tmp = "$OutFile.part"
-    & curl.exe -L --fail --retry 3 --retry-delay 2 -o $tmp $Asset.browser_download_url
+    # GitHub 的 release-assets 主机在国内会间歇性连不上，多重试几次
+    & curl.exe -L --fail --retry 6 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o $tmp $Asset.browser_download_url
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "  curl 失败，改用 Invoke-WebRequest 重试"
-        Invoke-WebRequest $Asset.browser_download_url -OutFile $tmp -TimeoutSec 1800
+        Write-Host "  curl 直连失败，改用 Invoke-WebRequest 再试"
+        try {
+            Invoke-WebRequest $Asset.browser_download_url -OutFile $tmp -TimeoutSec 1800
+        } catch {
+            throw "下载失败（GitHub 资源域名在国内不稳定）。可挂代理后重试，或改用镜像地址：$($Asset.browser_download_url)"
+        }
     }
     Move-Item -LiteralPath $tmp -Destination $OutFile -Force
 }
