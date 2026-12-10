@@ -28,14 +28,14 @@ $Mirrors = @(
 )
 
 function Get-LatestRelease {
-    $h = @{ 'User-Agent' = 'hermes-desktop-updater'; 'Accept' = 'application/vnd.github+json' }
+    # 国内访问 api.github.com 偶尔 TLS 中断，统一走 curl 并多重试
     $api = "https://api.github.com/repos/$Repo/releases?per_page=20"
-    for ($i = 1; $i -le 4; $i++) {
-        try { return (Invoke-RestMethod $api -Headers $h -TimeoutSec 30) } catch {
-            if ($i -eq 4) { throw }
-            Start-Sleep -Seconds 3
-        }
+    $raw = & curl.exe -s --fail --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 20 `
+        -H "User-Agent: hermes-desktop-updater" -H "Accept: application/vnd.github+json" $api
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) {
+        throw "无法获取版本列表（GitHub API 连接失败），请检查网络后重试"
     }
+    return ($raw | ConvertFrom-Json)
 }
 
 function Select-Asset {
