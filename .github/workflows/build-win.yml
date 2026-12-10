@@ -59,7 +59,7 @@ jobs:
           $rels = Invoke-RestMethod "https://api.github.com/repos/${{ github.repository }}/releases?per_page=50" -Headers @{ "User-Agent" = "ci"; "Authorization" = "token $env:GH_TOKEN" }
           $hit = $rels | Where-Object {
             $_.tag_name -like "$env:UPSTREAM-win-*" -and
-            ($_.assets | Where-Object { $_.name -like "*-$($env:VARIANT).zip" })
+            ($_.assets | Where-Object { $_.name -like "*-$($env:VARIANT).zip" -or $_.name -like "*-$($env:VARIANT).zip.part01" })
           } | Select-Object -First 1
           if ($hit -and "${{ inputs.ref }}" -eq "auto") {
             Write-Output "already have $($hit.tag_name) ($env:VARIANT) for $env:UPSTREAM, skipping"
@@ -170,6 +170,40 @@ jobs:
           "sha=$sha" >> $env:GITHUB_OUTPUT
           "mb=$mb" >> $env:GITHUB_OUTPUT
 
+      - name: Split zip for release assets
+        if: steps.guard.outputs.skip != 'true'
+        id: split
+        shell: pwsh
+        env:
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          $size = (Get-Item $env:ZIP).Length
+          $chunk = [int64]1830 * 1MB
+          if ($size -le 1950MB) {
+            Write-Output "single asset upload: $([math]::Round($size/1MB,1)) MB"
+            "parts=$env:ZIP" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $in = [IO.File]::OpenRead((Resolve-Path $env:ZIP))
+          $buf = New-Object byte[] (8MB)
+          $idx = 1; $written = 0; $os = $null
+          while (($n = $in.Read($buf,0,$buf.Length)) -gt 0) {
+            $off = 0
+            while ($off -lt $n) {
+              if ($null -eq $os) {
+                $partName = "{0}.part{1:d2}" -f $env:ZIP, $idx
+                $os = [IO.File]::Create($partName); $written = 0; $idx++
+              }
+              $take = [math]::Min([int64]($n - $off), [int64]($chunk - $written))
+              $os.Write($buf, $off, [int]$take); $written += $take; $off += $take
+              if ($written -ge $chunk) { $os.Close(); $os.Dispose(); $os = $null }
+            }
+          }
+          if ($os) { $os.Close(); $os.Dispose() }
+          $in.Close(); $in.Dispose()
+          $parts = @(Get-ChildItem -LiteralPath . -Filter "$($env:ZIP).part*" | Sort-Object Name | ForEach-Object { $_.Name })
+          foreach ($p in $parts) { Write-Output ("{0}  {1} MB" -f $p, [math]::Round((Get-Item -LiteralPath $p).Length/1MB,1)) }
+          "parts=" + ($parts -join ",") >> $env:GITHUB_OUTPUT
       - name: Upload workflow artifact
         if: steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
@@ -188,6 +222,7 @@ jobs:
           ZIP: ${{ steps.pack.outputs.zip }}
           SHA: ${{ steps.pack.outputs.sha }}
           MB: ${{ steps.pack.outputs.mb }}
+          PARTS: ${{ steps.split.outputs.parts }}
           REPO: ${{ github.repository }}
         run: |
           $H = @{ Authorization = "token $env:GH_TOKEN"; "User-Agent" = "hermes-ci"; Accept = "application/vnd.github+json" }
@@ -196,5 +231,21 @@ jobs:
           $relBody = @{ tag_name = $env:OUT_TAG; name = "Hermes Desktop $($env:UPSTREAM) ($($env:VARIANT), win x64)"; body = $notes; draft = $false; prerelease = $false } | ConvertTo-Json
           $rel = Invoke-RestMethod "https://api.github.com/repos/$($env:REPO)/releases" -Method Post -Body $relBody -ContentType "application/json" -Headers $H -TimeoutSec 60
           Write-Output "release id=$($rel.id) tag=$($rel.tag_name)"
-          $up = Invoke-RestMethod "https://uploads.github.com/repos/$($env:REPO)/releases/$($rel.id)/assets?name=$($env:ZIP)" -Method Post -InFile $env:ZIP -ContentType "application/zip" -Headers $H -TimeoutSec 1800
-          Write-Output "asset: $($up.name) $([math]::Round($up.size/1MB,1)) MB -> $($up.browser_download_url)"
+          $parts = $env:PARTS -split "," | Where-Object { $_ }
+          if (-not $parts) { throw "no assets to upload" }
+          foreach ($p in $parts) {
+            $p = $p.Trim()
+            Write-Output "uploading $p ($([math]::Round((Get-Item -LiteralPath $p).Length/1MB,1)) MB) ..."
+            $ok = $false
+            for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+              try {
+                $up = Invoke-RestMethod "https://uploads.github.com/repos/$($env:REPO)/releases/$($rel.id)/assets?name=$p" -Method Post -InFile $p -ContentType "application/octet-stream" -Headers $H -TimeoutSec 1800
+                Write-Output "asset: $($up.name) $([math]::Round($up.size/1MB,1)) MB -> $($up.browser_download_url)"
+                $ok = $true
+              } catch {
+                Write-Output "attempt $i failed: $($_.Exception.Message)"
+                Start-Sleep -Seconds 15
+              }
+            }
+            if (-not $ok) { throw "upload failed for $p" }
+          }
